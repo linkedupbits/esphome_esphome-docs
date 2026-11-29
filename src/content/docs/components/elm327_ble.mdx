@@ -1,0 +1,138 @@
+---
+description: "Instructions for setting up an ELM327 OBD-II adapter over Bluetooth LE, for other components to query a vehicle's ECUs."
+title: "ELM327 BLE"
+---
+import APIRef from '@components/APIRef.astro';
+
+
+The `elm327_ble` component talks to an ELM327-based OBD-II adapter over Bluetooth LE (such as the
+LELink2, sold as "OBDBLE") and sets it up for UDS requests over ISO 15765-4 (11-bit CAN, 500 kbaud).
+It is a driver, not a sensor: it knows nothing about any particular car. A vehicle-specific component
+(for example a car's own decoder) registers the queries it needs and decodes the replies.
+
+It does not create any entities of its own, other than an optional [raw response](#text_sensor) text
+sensor used while reverse-engineering a new query.
+
+The component needs a [BLE Client](/components/ble_client/) to hold the connection, which in turn needs
+the [ESP32 BLE Tracker](/components/esp32_ble_tracker/) to find the adapter.
+
+> [!WARNING]
+> The BLE software stack on the ESP32 consumes a significant amount of RAM on the device.
+>
+> **Crashes are likely to occur** if you include too many additional components in your device's
+> configuration. Memory-intensive components such as [Voice Assistant](/components/voice_assistant/) and
+> other audio components are most likely to cause issues.
+
+```yaml
+esp32_ble_tracker:
+
+ble_client:
+  - mac_address: XX:XX:XX:XX:XX:XX
+    id: obd_adapter
+
+elm327_ble:
+  id: obd
+  ble_client_id: obd_adapter
+  update_interval: 60s
+```
+
+## Configuration Variables
+
+- **ble_client_id** (**Required**, [ID](/guides/configuration-types/#id)): ID of the associated BLE
+  client.
+- **id** (*Optional*, [ID](/guides/configuration-types/#id)): The ID to use for code generation, and
+  for a vehicle component to pass to [`add_query`](#for-vehicle-component-authors).
+- **service_uuid** (*Optional*, int): The 16-bit GATT service UUID the adapter's characteristic lives
+  under. Defaults to `0xFFE0` (the LELink2's).
+- **characteristic_uuid** (*Optional*, int): The 16-bit GATT characteristic UUID used for both writing
+  commands and receiving notifications. Defaults to `0xFFE1` (the LELink2's).
+- **command_timeout** (*Optional*, [Time](/guides/configuration-types/#time)): How long to wait for the
+  adapter's `>` prompt after sending a command, before giving up on it. Defaults to `5s`.
+- **queries** (*Optional*, list): Raw queries to poll in addition to whatever a vehicle component
+  registers in C++. Every reply is logged at `DEBUG`, and shown by the
+  [raw response](#text_sensor) text sensor if you add one. Useful while reverse-engineering a new
+  query, without having to write a vehicle component for it yet. See [below](#queries).
+- All other options from [Polling Component](/components/#polling-component).
+
+### `queries`
+
+```yaml
+elm327_ble:
+  id: obd
+  ble_client_id: obd_adapter
+  queries:
+    - name: lbc_group1
+      request_id: 0x79B
+      response_id: 0x7BB
+      service: "2101"
+```
+
+- **name** (**Required**, string): A name for this query, used in logs and in the
+  [raw response](#text_sensor) text sensor.
+- **request_id** (**Required**, int): The CAN ID the request is sent to, e.g. `0x79B`.
+- **response_id** (**Required**, int): The CAN ID the ECU answers on, e.g. `0x7BB`.
+- **service** (**Required**, string): The UDS request, as hex, without the ISO-TP length byte, e.g.
+  `"2101"` or `"22 0E 01"` (spaces are ignored).
+
+## `text_sensor`
+
+A text sensor showing `<query name>=<hex reply>` for every positive reply — the raw queries above, and
+anything a vehicle component registers. Useful for finding the hex payload of a new field before
+decoding it properly.
+
+```yaml
+text_sensor:
+  - platform: elm327_ble
+    elm327_ble_id: obd
+    raw_response:
+      name: "OBD Raw Response"
+```
+
+### Configuration Variables
+
+- **elm327_ble_id** (**Required**, [ID](/guides/configuration-types/#id)): ID of the `elm327_ble`
+  component.
+- **raw_response** (*Optional*): The text sensor itself. All options from
+  [Text Sensor](/components/text_sensor/#config-text_sensor).
+
+## How It Works
+
+Once the BLE notify subscription is active, the component sets the adapter up:
+`ATZ ATE0 ATL0 ATS0 ATH1 ATCAF1 ATSP6 ATAT1 ATST64` — echo off, headers on (so every CAN frame arrives
+with its ID), ISO 15765-4 at 11-bit/500 kbaud. If that fails while the BLE link stays up, it retries
+every 10 seconds.
+
+Every `update_interval` (or on a manual [`component.update`](/components/#on-update-action)), it sends
+each registered query in turn: the request header and flow control (`ATSH`, `ATFCSH`, `ATFCSD300000`,
+`ATFCSM1`) and the receive filter (`ATCRA`) once per ECU, then the request itself. It reassembles
+ISO-TP multi-frame replies itself, and hands each positive reply (the ISO-TP length byte stripped, so
+the first byte of the data is the response service ID) to the registering component.
+
+If an ECU answers `CAN ERROR`, it is treated as asleep and the rest of that cycle's queries to it are
+skipped — other ECUs may still answer. A query can also be marked as a *gate* in C++ (typically a
+diagnostic session request): a gate query always runs first for its ECU, and if it gets no positive
+reply, the rest of that cycle's queries to the same ECU are skipped without being sent at all.
+
+## For Vehicle Component Authors
+
+`elm327_ble` does not decode anything itself. A vehicle-specific component registers the queries it
+needs and gets the replies back through callbacks:
+
+```cpp
+elm->add_query(name, request_id, response_id, service, gate);  // before or during setup
+elm->add_on_result_callback([](const elm327_ble::Query &q, const std::vector<uint8_t> &data) {});
+elm->add_on_cycle_end_callback([](uint32_t replies) {});  // 0 = nothing answered this cycle
+elm->add_on_disconnect_callback([]() {});
+```
+
+Queries with the same `request_id` and `service` are polled once no matter how many entities ask for
+them. Pass the `Elm327Ble *` into your component's constructor in its `to_code`, so it is available
+before any platform (e.g. a sensor) registers a query against it.
+
+## See Also
+
+- [BLE Client](/components/ble_client/)
+- [ESP32 BLE Tracker](/components/esp32_ble_tracker/)
+- [Text Sensor](/components/text_sensor/)
+- <APIRef text="elm327_ble.h" path="elm327_ble/elm327_ble.h" />
+- <APIRef text="elm_client.h" path="elm327_ble/elm_client.h" />
