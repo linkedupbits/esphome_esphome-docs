@@ -6,9 +6,10 @@ import APIRef from '@components/APIRef.astro';
 
 
 The `elm327_ble` component talks to an ELM327-based OBD-II adapter over Bluetooth LE (such as the
-LELink2, sold as "OBDBLE") and sets it up for UDS requests over ISO 15765-4 (11-bit CAN, 500 kbaud).
-It is a driver, not a sensor: it knows nothing about any particular car. A vehicle-specific component
-(for example a car's own decoder) registers the queries it needs and decodes the replies.
+LELink2, which advertises itself as "OBDBLE") and sets it up for UDS requests over ISO 15765-4
+(11-bit CAN, 500 kbaud). It is a driver, not a sensor: it knows nothing about any particular car. A
+vehicle-specific component (for example a car's own decoder) registers the queries it needs and
+decodes the replies. It is ESP32-only.
 
 It does not create any entities of its own, other than an optional [raw response](#text_sensor) text
 sensor used while reverse-engineering a new query.
@@ -38,8 +39,8 @@ elm327_ble:
 
 ## Configuration Variables
 
-- **ble_client_id** (**Required**, [ID](/guides/configuration-types/#id)): ID of the associated BLE
-  client.
+- **ble_client_id** (*Optional*, [ID](/guides/configuration-types/#id)): ID of the associated BLE
+  client. Only needed if you have more than one.
 - **id** (*Optional*, [ID](/guides/configuration-types/#id)): The ID to use for code generation, and
   for a vehicle component to pass to [`add_query`](#for-vehicle-component-authors).
 - **service_uuid** (*Optional*, int): The 16-bit GATT service UUID the adapter's characteristic lives
@@ -48,11 +49,12 @@ elm327_ble:
   commands and receiving notifications. Defaults to `0xFFE1` (the LELink2's).
 - **command_timeout** (*Optional*, [Time](/guides/configuration-types/#time)): How long to wait for the
   adapter's `>` prompt after sending a command, before giving up on it. Defaults to `5s`.
+- **update_interval** (*Optional*, [Time](/guides/configuration-types/#time)): How often to poll the
+  registered queries. Defaults to `60s`.
 - **queries** (*Optional*, list): Raw queries to poll in addition to whatever a vehicle component
   registers in C++. Every reply is logged at `DEBUG`, and shown by the
   [raw response](#text_sensor) text sensor if you add one. Useful while reverse-engineering a new
   query, without having to write a vehicle component for it yet. See [below](#queries).
-- All other options from [Polling Component](/components/#polling-component).
 
 ### `queries`
 
@@ -90,8 +92,8 @@ text_sensor:
 
 ### Configuration Variables
 
-- **elm327_ble_id** (**Required**, [ID](/guides/configuration-types/#id)): ID of the `elm327_ble`
-  component.
+- **elm327_ble_id** (*Optional*, [ID](/guides/configuration-types/#id)): ID of the `elm327_ble`
+  component. Only needed if you have more than one.
 - **raw_response** (*Optional*): The text sensor itself. All options from
   [Text Sensor](/components/text_sensor/#config-text_sensor).
 
@@ -102,11 +104,14 @@ Once the BLE notify subscription is active, the component sets the adapter up:
 with its ID), ISO 15765-4 at 11-bit/500 kbaud. If that fails while the BLE link stays up, it retries
 every 10 seconds.
 
-Every `update_interval` (or on a manual [`component.update`](/components/#on-update-action)), it sends
-each registered query in turn: the request header and flow control (`ATSH`, `ATFCSH`, `ATFCSD300000`,
-`ATFCSM1`) and the receive filter (`ATCRA`) once per ECU, then the request itself. It reassembles
-ISO-TP multi-frame replies itself, and hands each positive reply (the ISO-TP length byte stripped, so
-the first byte of the data is the response service ID) to the registering component.
+Every `update_interval` (or on a manual
+[`component.update`](/automations/actions/#component-update-action)), it sends each registered query
+in turn: the request header and flow control (`ATSH`, `ATFCSH`, `ATFCSD300000`, `ATFCSM1`) and the
+receive filter (`ATCRA`) once per ECU, then the request itself. It reassembles ISO-TP multi-frame
+replies itself, and hands each positive reply (the ISO-TP length byte stripped, so the first byte of
+the data is the response service ID) to the registering component.
+
+A negative response (`7F ...`) is logged as a warning and not passed to the registering component.
 
 If an ECU answers `CAN ERROR`, it is treated as asleep and the rest of that cycle's queries to it are
 skipped — other ECUs may still answer. A query can also be marked as a *gate* in C++ (typically a
@@ -119,7 +124,7 @@ reply, the rest of that cycle's queries to the same ECU are skipped without bein
 needs and gets the replies back through callbacks:
 
 ```cpp
-elm->add_query(name, request_id, response_id, service, gate);  // before or during setup
+elm->add_query(name, request_id, response_id, service, gate);  // usually during setup
 elm->add_on_result_callback([](const elm327_ble::Query &q, const std::vector<uint8_t> &data) {});
 elm->add_on_cycle_end_callback([](uint32_t replies) {});  // 0 = nothing answered this cycle
 elm->add_on_disconnect_callback([]() {});
