@@ -1,0 +1,183 @@
+---
+description: "Instructions for reading a Nissan Leaf's battery, charging and drive data over OBD-II."
+title: "Nissan Leaf OBD"
+---
+
+The `nissan_leaf_obd` component decodes a Nissan Leaf's battery, charging and drive data from the
+UDS queries it registers with [ELM327 BLE](/components/elm327_ble/). It is a hub: add entities
+under its `sensor`, `binary_sensor` and `text_sensor` platforms for the values you want, and only
+those queries are polled.
+
+It is ESP32-only, and needs an [ELM327 BLE](/components/elm327_ble/) adapter configured first.
+
+The offsets and scaling this decodes follow [pbutterworth/py-nissan-leaf-obd-ble
+](https://github.com/pbutterworth/py-nissan-leaf-obd-ble), and were checked against a 40 kWh ZE1
+(2018-2023 facelift). Other model years, and the 24/30 kWh cars, may read some fields differently
+or not at all.
+
+```yaml
+esp32_ble_tracker:
+
+ble_client:
+  - mac_address: XX:XX:XX:XX:XX:XX
+    id: obd_adapter
+
+elm327_ble:
+  id: obd
+  ble_client_id: obd_adapter
+
+nissan_leaf_obd:
+  id: leaf
+
+sensor:
+  - platform: nissan_leaf_obd
+    state_of_charge:
+      name: "State of Charge"
+    battery_health:
+      name: "Battery Health"
+
+text_sensor:
+  - platform: nissan_leaf_obd
+    last_update:
+      name: "Last Update"
+```
+
+## Configuration Variables
+
+- **elm327_ble_id** (*Optional*, [ID](/guides/configuration-types/#id)): ID of the `elm327_ble`
+  component to poll through. Only needed if you have more than one.
+- **id** (*Optional*, [ID](/guides/configuration-types/#id)): The ID to use for code generation.
+- **restore_values** (*Optional*, boolean): Save the last value of every field (except the
+  momentary ones below) to flash, and publish it again at boot before the car has answered.
+  Defaults to `true`.
+
+## How It Works
+
+A value is only published when the car actually answers: a disconnect, a sleeping car or a `NO
+DATA`/`CAN ERROR` reply leaves every entity at its last value rather than going unavailable. Most
+fields change slowly and are restored from flash at boot (when `restore_values` is `true`) and
+saved back whenever one of them changes. A handful of fast-moving fields -- the ones a reader would
+expect to jump on every poll, such as pack current, 12 V current, RPM, speed and the various power
+readings -- are never written to flash, so they read unknown after a reboot until the car answers
+again.
+
+Reading the vehicle control module (VCM) starts with a UDS diagnostic session request; if that
+alone gets no reply the car is treated as asleep and the rest of that poll's VCM reads are skipped,
+same as for [ELM327 BLE](/components/elm327_ble/)'s own gate queries in general.
+
+## `sensor`
+
+```yaml
+sensor:
+  - platform: nissan_leaf_obd
+    state_of_charge:
+      name: "State of Charge"
+    battery_capacity:
+      name: "Battery Capacity"
+```
+
+### Configuration Variables
+
+- **nissan_leaf_obd_id** (*Optional*, [ID](/guides/configuration-types/#id)): ID of the
+  `nissan_leaf_obd` component. Only needed if you have more than one.
+- Each key below (*Optional*): All options from [Sensor](/components/sensor/).
+
+| Key | From | Notes |
+| --- | --- | --- |
+| `state_of_charge` | Battery controller (LBC) | |
+| `battery_health` | LBC | State of health |
+| `battery_capacity` | LBC | |
+| `battery_voltage` | LBC | Pack voltage |
+| `battery_current_1` | LBC | |
+| `battery_current_2` | LBC | A second pack current reading |
+| `cell_voltage_min` / `cell_voltage_max` / `cell_voltage_average` | LBC | Across all cell groups |
+| `cell_voltage_spread` | LBC | `cell_voltage_max` − `cell_voltage_min`, in mV |
+| `cell_min_number` / `cell_max_number` | LBC | 1-based cell group number |
+| `balancing_cells` | LBC | Count of cell groups currently balancing |
+| `pack_temperature_1`..`pack_temperature_4` | LBC | One per pack temperature sensor fitted |
+| `module_1_voltage`..`module_24_voltage` | LBC | Average of each module's series cell groups |
+| `bat_12v_voltage` / `bat_12v_current` | VCM | The 12 V accessory battery |
+| `quick_charges` / `l1_l2_charges` | VCM | Charge-session counts |
+| `ambient_temperature` | VCM | |
+| `estimated_ac_power` / `estimated_ptc_power` | VCM | Cabin heating/cooling |
+| `aux_power` / `ac_power` | VCM | |
+| `rpm` | VCM | Motor RPM |
+| `obc_out_power` | VCM | Onboard charger output |
+| `motor_power` | VCM | |
+| `speed` | VCM | |
+| `odometer` | Instrument cluster | |
+| `range_remaining` | Instrument cluster | See [below](#known-issues) |
+| `tyre_pressure_front_right` / `_front_left` / `_rear_right` / `_rear_left` | Instrument cluster | See [below](#known-issues) |
+
+## `binary_sensor`
+
+```yaml
+binary_sensor:
+  - platform: nissan_leaf_obd
+    power_switch:
+      name: "Power Switch"
+```
+
+### Configuration Variables
+
+- **nissan_leaf_obd_id** (*Optional*, [ID](/guides/configuration-types/#id)): ID of the
+  `nissan_leaf_obd` component. Only needed if you have more than one.
+- Each key below (*Optional*): All options from [Binary Sensor](/components/binary_sensor/).
+
+| Key | Notes |
+| --- | --- |
+| `power_switch` | The car's "power" (ignition) switch |
+| `ac_on` | |
+| `rear_heater` | See [below](#known-issues) |
+| `eco_mode` | See [below](#known-issues) |
+| `e_pedal_mode` | |
+
+## `text_sensor`
+
+```yaml
+text_sensor:
+  - platform: nissan_leaf_obd
+    gear_position:
+      name: "Gear Position"
+    last_update:
+      name: "Last Update"
+```
+
+### Configuration Variables
+
+- **nissan_leaf_obd_id** (*Optional*, [ID](/guides/configuration-types/#id)): ID of the
+  `nissan_leaf_obd` component. Only needed if you have more than one.
+- **last_update** (*Optional*): The time of the car's last reply, as the entities above were last
+  updated. Needs a [`time:`](/components/time/) component to set the clock; replies before that
+  are not stamped. Published (and saved, if `restore_values` is `true`) only when a session of
+  replies starts and when it ends, not on every poll. All options from
+  [Text Sensor](/components/text_sensor/#config-text_sensor).
+- **gear_position** (*Optional*): `Park`, `Reverse`, `Neutral`, `Drive` or `B` (the ZE1's
+  regenerative-braking mode). All options from [Text Sensor](/components/text_sensor/#config-text_sensor).
+- **plug_state** (*Optional*): `Not plugged`, `Partial plugged` or `Plugged`. All options from
+  [Text Sensor](/components/text_sensor/#config-text_sensor).
+- **charge_mode** (*Optional*): `Not charging`, `L1 charging`, `L2 charging` or `L3 charging`. All
+  options from [Text Sensor](/components/text_sensor/#config-text_sensor).
+
+## Known Issues
+
+On the 40 kWh ZE1 this was checked against:
+
+- **range_remaining** does not carry the instrument cluster's displayed range. The query that
+  should hold it returns the same bytes at noticeably different displayed ranges, so this field is
+  unreliable and may read a stale or unrelated value.
+- **rear_heater** and **eco_mode** do not reliably report what their names suggest; their raw codes
+  did not match the car's actual state in every check.
+- The **tyre_pressure_** fields read `0` while the car is parked, since the tyre sensors themselves
+  sleep; expect a reading only while driving.
+
+If you find better decodings for these, or for other model years, a pull request against
+[pbutterworth/py-nissan-leaf-obd-ble](https://github.com/pbutterworth/py-nissan-leaf-obd-ble) (the
+reference this component follows) helps every user of it, not just this component.
+
+## See Also
+
+- [ELM327 BLE](/components/elm327_ble/)
+- [Sensor](/components/sensor/)
+- [Binary Sensor](/components/binary_sensor/)
+- [Text Sensor](/components/text_sensor/)
